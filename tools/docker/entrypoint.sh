@@ -79,7 +79,12 @@ fi
 # ---- plain warnings (never refusals)
 cpuinfo="${STRATA_CPUINFO:-/proc/cpuinfo}"
 if [ -r "$cpuinfo" ] && grep -q '^flags' "$cpuinfo" && ! grep -m1 '^flags' "$cpuinfo" | grep -qw avx2; then
-  warn "This computer's CPU has no AVX2. The engine is built for CPUs with AVX2 and may stop with 'illegal instruction'."
+  if [ "${STRATA_ISA_FLOOR:-}" = "none" ] || [ "${STRATA_ISA_FLOOR:-}" = "avx" ] || \
+     grep -qs '"isa_floor": *"\(none\|avx\)"' /opt/strata/components/*/*/BUILD.json /opt/strata/components/*/*/*/BUILD.json /opt/tretistrata/bin/BUILD.json 2>/dev/null; then
+    say "Non-AVX2 CPU detected; running legacy-ISA build (STRATA_ISA_FLOOR=${STRATA_ISA_FLOOR:-auto})."
+  else
+    warn "This computer's CPU has no AVX2. The engine is built for CPUs with AVX2 and may stop with 'illegal instruction'."
+  fi
 fi
 limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)
 case "$limit" in max|"") ;; *[!0-9]*) ;; *)
