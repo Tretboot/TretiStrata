@@ -22,6 +22,7 @@ extern const uint8_t*  const g_host_kmask_iq2xs     = kmask_iq2xs;
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <vector>
@@ -165,22 +166,29 @@ CpuSimdLevel detect_x86_simd() noexcept {
     uint32_t r[4] = {0, 0, 0, 0};
     query_cpuid(0, 0, r);
     const uint32_t max_leaf = r[0];
-    if (max_leaf < 7) return CpuSimdLevel::Base;
+    if (max_leaf < 1) return CpuSimdLevel::Base;
 
     query_cpuid(1, 0, r);
+    const bool has_ssse3   = (r[2] & (1u << 9)) != 0;
+    const bool has_sse41   = (r[2] & (1u << 19)) != 0;
+    const bool has_sse42   = (r[2] & (1u << 20)) != 0;
+    const CpuSimdLevel sse_fallback =
+        (has_ssse3 && has_sse41 && has_sse42) ? CpuSimdLevel::Sse42 : CpuSimdLevel::Base;
+    if (max_leaf < 7) return sse_fallback;
+
     const bool has_osxsave = (r[2] & (1u << 27)) != 0;
     const bool has_avx     = (r[2] & (1u << 28)) != 0;
     const bool has_fma     = (r[2] & (1u << 12)) != 0;
     const bool has_f16c    = (r[2] & (1u << 29)) != 0;
-    if (!has_osxsave || !has_avx || !has_fma || !has_f16c) return CpuSimdLevel::Base;
+    if (!has_osxsave || !has_avx || !has_fma || !has_f16c) return sse_fallback;
 
     const uint64_t xcr0 = query_xcr0();
     const bool os_ymm = (xcr0 & 0x6u) == 0x6u;
-    if (!os_ymm) return CpuSimdLevel::Base;
+    if (!os_ymm) return sse_fallback;
 
     query_cpuid(7, 0, r);
     const bool has_avx2 = (r[1] & (1u << 5)) != 0;
-    if (!has_avx2) return CpuSimdLevel::Base;
+    if (!has_avx2) return sse_fallback;
 
     const bool os_zmm = (xcr0 & 0xE6u) == 0xE6u; // XMM + YMM + OPMASK + ZMM_Hi256 + Hi16_ZMM
     const bool has_avx512f    = (r[1] & (1u << 16)) != 0;
@@ -931,9 +939,23 @@ void dequant_kv_vec(int kv_qtype, const uint8_t* src, float* dst, int dim) noexc
     }
 }
 
+CpuSimdLevel parse_env_simd() noexcept {
+    const char* s = std::getenv("STRATA_GLIMMER_SIMD");
+    if (!s || !s[0]) return CpuSimdLevel::Auto;
+    if (std::strcmp(s, "base") == 0 || std::strcmp(s, "scalar") == 0) return CpuSimdLevel::Base;
+    if (std::strcmp(s, "sse42") == 0 || std::strcmp(s, "sse") == 0)   return CpuSimdLevel::Sse42;
+    if (std::strcmp(s, "avx2") == 0)                                 return CpuSimdLevel::Avx2;
+    if (std::strcmp(s, "avx512") == 0 || std::strcmp(s, "avx512vnni") == 0) return CpuSimdLevel::Avx512Vnni;
+    return CpuSimdLevel::Auto;
+}
+
 CpuSimdLevel resolve_simd(CpuSimdLevel req) noexcept {
     const CpuSimdLevel hw = cpu_ffn_detect_simd();
-    if (req == CpuSimdLevel::Auto) return hw;
+    if (req == CpuSimdLevel::Auto) {
+        static const CpuSimdLevel env_req = parse_env_simd();
+        if (env_req == CpuSimdLevel::Auto) return hw;
+        return (static_cast<int>(env_req) <= static_cast<int>(hw)) ? env_req : hw;
+    }
     return (static_cast<int>(req) <= static_cast<int>(hw)) ? req : hw;
 }
 
@@ -1049,6 +1071,7 @@ const char* cpu_ffn_simd_name(CpuSimdLevel level) noexcept {
     switch (level) {
         case CpuSimdLevel::Avx512Vnni: return "avx512vnni";
         case CpuSimdLevel::Avx2:       return "avx2";
+        case CpuSimdLevel::Sse42:      return "sse42";
         case CpuSimdLevel::Base:       return "base";
         default:                       return "auto";
     }
@@ -1160,6 +1183,10 @@ void cpu_ffn_quantize_acts(const float* x_f32, int T, int K,
         detail::quantize_acts_avx2(x_f32, T, K, need_q80, need_q8k, out)) {
         return;
     }
+    if (level >= CpuSimdLevel::Sse42 &&
+        detail::quantize_acts_sse42(x_f32, T, K, need_q80, need_q8k, out)) {
+        return;
+    }
     detail::quantize_acts_base(x_f32, T, K, need_q80, need_q8k, out);
 }
 
@@ -1176,6 +1203,10 @@ void cpu_ffn_dot_rows_tile(int qtype, const void* w_data, size_t w_row_bytes,
     }
     if (level >= CpuSimdLevel::Avx2 &&
         detail::dot_rows_tile_avx2(qtype, w_data, w_row_bytes, n_in, r0, r1, act, t0, nt, out, out_stride)) {
+        return;
+    }
+    if (level >= CpuSimdLevel::Sse42 &&
+        detail::dot_rows_tile_sse42(qtype, w_data, w_row_bytes, n_in, r0, r1, act, t0, nt, out, out_stride)) {
         return;
     }
     detail::dot_rows_tile_base(qtype, w_data, w_row_bytes, n_in, r0, r1, act, t0, nt, out, out_stride);

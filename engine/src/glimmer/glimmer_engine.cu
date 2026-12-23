@@ -1815,9 +1815,10 @@ struct GlimmerEngine::Impl {
             const int n_workers = recommended_host_worker_count();
             host_ffn_pool = std::make_unique<HostFfnPool>(n_workers, /*pin_threads=*/true);
             std::fprintf(stderr,
-                         "[glimmer] hybrid CPU+GPU FFN active: %d layers split (%d groups, %.1f MiB RAM, %d CPU workers)\n",
+                         "[glimmer] hybrid CPU+GPU FFN active: %d layers split (%d groups, %.1f MiB RAM, %d CPU workers, simd=%s)\n",
                          cpu_ffn_layers_split, total_cpu_ffn_groups,
-                         static_cast<double>(host_ffn_bytes) / (1024.0 * 1024.0), n_workers);
+                         static_cast<double>(host_ffn_bytes) / (1024.0 * 1024.0), n_workers,
+                         cpu_ffn_simd_name(cpu_ffn_detect_simd()));
         }
 
         // 7. Compute compact modulo SWA & draft KV ring capacities (NO power-of-2 4096 rounding!).

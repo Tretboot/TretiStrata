@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <unordered_map>
 
@@ -35,7 +36,180 @@ inline int dma_batch_mode(int default_mode = 0) {
     return mode;
 }
 
+/// TretiStrata: opt-in pinned host staging ring for pageable expert DMA (STRATA_DMA_BOUNCE=<MiB>, default 0 = off).
+/// On WSL2/WDDM where the driver caps cudaHostRegister at ~1 GiB (STRATA_PCIE_PAGEABLE=1|2), direct cudaMemcpyAsync
+/// from pageable host memory serializes inside the CUDA driver.  A small pinned write-combined ring (e.g. 32-48 MiB)
+/// fits well under the WDDM pin cap and pipelines host memcpy with true async PCIe DMA per blob.
+inline size_t dma_bounce_bytes() {
+    static const size_t cap = [] {
+        const char* e = std::getenv("STRATA_DMA_BOUNCE");
+        if (e == nullptr || e[0] == '\0') return size_t(0);
+        const int v = std::atoi(e);
+        if (v <= 0) return size_t(0);
+        const int mib = v == 1 ? 48 : (v < 4 ? 4 : (v > 256 ? 256 : v));
+        return static_cast<size_t>(mib) << 20;
+    }();
+    return cap;
+}
+
 namespace detail {
+
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+class BounceRing {
+public:
+    static constexpr size_t kSlots = 128;
+    static constexpr size_t kAlign = 4096;
+
+    static BounceRing* for_current_device() {
+        const size_t cap = dma_bounce_bytes();
+        if (cap == 0) return nullptr;
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 8) return nullptr;
+        static std::mutex reg_mu;
+        static BounceRing* rings[8] = {};
+        std::lock_guard<std::mutex> lk(reg_mu);
+        if (rings[dev] == nullptr) {
+            // Intentionally immortal singleton: avoids cudaFreeHost/cudaEventDestroy during CUDA driver teardown.
+            rings[dev] = new BounceRing(cap);
+        }
+        return rings[dev]->base_ != nullptr ? rings[dev] : nullptr;
+    }
+
+    cudaError_t copy_many(void* const* dst, const void* const* src, const size_t* bytes, size_t n,
+                          cudaStream_t stream) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const int kick = kick_stride();
+        for (size_t i = 0; i < n; ++i) {
+            const cudaError_t e = copy_one_locked(dst[i], src[i], bytes[i], stream);
+            if (e != cudaSuccess) return e;
+            if (kick > 0 && (i == 0 || ((i + 1) % static_cast<size_t>(kick)) == 0)) (void) cudaStreamQuery(stream);
+        }
+        return cudaSuccess;
+    }
+
+    cudaError_t copy_expert_many(uint8_t* dst, const uint8_t* const* src, int n, size_t bytes,
+                                 cudaStream_t stream, const unsigned long long* dst2) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const int kick = kick_stride();
+        for (int i = 0; i < n; ++i) {
+            void* d_i = (dst2 != nullptr && dst2[i] != 0)
+                            ? reinterpret_cast<void*>(static_cast<uintptr_t>(dst2[i]))
+                            : static_cast<void*>(dst != nullptr ? (dst + static_cast<size_t>(i) * bytes) : nullptr);
+            const cudaError_t e = copy_one_locked(d_i, src[i], bytes, stream);
+            if (e != cudaSuccess) return e;
+            if (kick > 0 && (i == 0 || ((i + 1) % kick) == 0)) (void) cudaStreamQuery(stream);
+        }
+        return cudaSuccess;
+    }
+
+private:
+    struct Slot {
+        size_t begin = 0;
+        size_t end = 0;
+        cudaEvent_t ev = nullptr;
+    };
+
+    static int kick_stride() {
+        static const int k = [] {
+            const char* e = std::getenv("STRATA_DMA_BOUNCE_KICK");
+            return e != nullptr && e[0] != '\0' ? std::atoi(e) : 4;
+        }();
+        return k;
+    }
+
+    explicit BounceRing(size_t cap) : cap_(cap) {
+        static const bool use_wc = [] {
+            const char* e = std::getenv("STRATA_DMA_BOUNCE_WC");
+            return e == nullptr || e[0] == '\0' || std::atoi(e) != 0;
+        }();
+        void* mem = nullptr;
+        bool wc_ok = false;
+        if (use_wc) {
+            if (cudaHostAlloc(&mem, cap_, cudaHostAllocWriteCombined) == cudaSuccess && mem != nullptr) {
+                wc_ok = true;
+            } else {
+                (void) cudaGetLastError();
+                mem = nullptr;
+            }
+        }
+        if (mem == nullptr) {
+            if (cudaHostAlloc(&mem, cap_, cudaHostAllocDefault) != cudaSuccess || mem == nullptr) {
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "strata DMA: STRATA_DMA_BOUNCE=%zu MiB allocation failed; falling back to direct copies\n",
+                             cap_ >> 20);
+                return;
+            }
+        }
+        for (size_t i = 0; i < kSlots; ++i) {
+            if (cudaEventCreateWithFlags(&slots_[i].ev, cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                for (size_t j = 0; j < i; ++j) (void) cudaEventDestroy(slots_[j].ev);
+                (void) cudaFreeHost(mem);
+                return;
+            }
+        }
+        base_ = static_cast<uint8_t*>(mem);
+        std::fprintf(stderr, "strata DMA: pinned bounce ring ON (%zu MiB, %s, kick=%d)\n",
+                     cap_ >> 20, wc_ok ? "write-combined" : "default", kick_stride());
+    }
+
+    void drain_ready_locked() {
+        while (head_ < tail_) {
+            const cudaError_t q = cudaEventQuery(slots_[head_ % kSlots].ev);
+            if (q == cudaSuccess) {
+                ++head_;
+            } else {
+                if (q != cudaErrorNotReady) (void) cudaGetLastError();
+                break;
+            }
+        }
+    }
+
+    bool range_overlaps_locked(size_t pos, size_t end_pos) const {
+        for (size_t i = head_; i < tail_; ++i) {
+            const Slot& s = slots_[i % kSlots];
+            if (s.begin < end_pos && pos < s.end) return true;
+        }
+        return false;
+    }
+
+    cudaError_t copy_one_locked(void* dst_i, const void* src_i, size_t len, cudaStream_t stream) {
+        if (len == 0) return cudaSuccess;
+        const size_t aligned = (len + kAlign - 1) & ~(kAlign - 1);
+        if (aligned > cap_ / 2) {
+            return cudaMemcpyAsync(dst_i, src_i, len, cudaMemcpyHostToDevice, stream);
+        }
+        if (write_pos_ + aligned > cap_) write_pos_ = 0;
+        const size_t pos = write_pos_;
+        const size_t end_pos = pos + aligned;
+        drain_ready_locked();
+        while (head_ < tail_ && ((tail_ - head_) >= kSlots || range_overlaps_locked(pos, end_pos))) {
+            const cudaError_t we = cudaEventSynchronize(slots_[head_ % kSlots].ev);
+            ++head_;
+            if (we != cudaSuccess) return we;
+        }
+        std::memcpy(base_ + pos, src_i, len);
+        const cudaError_t ce = cudaMemcpyAsync(dst_i, base_ + pos, len, cudaMemcpyHostToDevice, stream);
+        if (ce != cudaSuccess) return ce;
+        Slot& slot = slots_[tail_ % kSlots];
+        const cudaError_t re = cudaEventRecord(slot.ev, stream);
+        if (re != cudaSuccess) return re;
+        slot.begin = pos;
+        slot.end = end_pos;
+        ++tail_;
+        write_pos_ = end_pos;
+        return cudaSuccess;
+    }
+
+    std::mutex mu_;
+    uint8_t* base_ = nullptr;
+    size_t cap_ = 0;
+    size_t write_pos_ = 0;
+    size_t head_ = 0;
+    size_t tail_ = 0;
+    Slot slots_[kSlots]{};
+};
+#endif
 
 // A registered Windows host pointer may differ from its device-visible alias; the batch API needs the alias
 // (cudaMemcpyAsync(kind=HostToDevice) resolves it itself).  The experts' blobs are fixed, so each is looked up once.
@@ -96,6 +270,11 @@ inline cudaError_t copy_blobs(void* const* dst, const void* const* src, const si
 #else
     (void) batch_mode;
 #endif
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if (auto* ring = detail::BounceRing::for_current_device()) {
+        return ring->copy_many(dst, src, bytes, n, stream);
+    }
+#endif
     for (size_t i = 0; i < n; ++i) {
         const cudaError_t e = cudaMemcpyAsync(dst[i], src[i], bytes[i], cudaMemcpyHostToDevice, stream);
         if (e != cudaSuccess) return e;
@@ -109,6 +288,11 @@ inline cudaError_t copy_expert_blobs(uint8_t* dst, const uint8_t* const* src, in
                                      cudaStream_t stream, int batch_mode,
                                      const unsigned long long* dst2 = nullptr) {
     if (n <= 0) return cudaSuccess;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if (auto* ring = detail::BounceRing::for_current_device()) {
+        return ring->copy_expert_many(dst, src, n, bytes, stream, dst2);
+    }
+#endif
     constexpr size_t cap = 128;
     if (batch_mode == 0 || (size_t) n > cap) {   // the old loop, with no staging of its own
         for (int i = 0; i < n; ++i) {

@@ -15,6 +15,7 @@
 //
 // Strict per-TU SIMD isolation:
 //   - glimmer_cpu_ffn_base.cpp   : baseline scalar + runtime CPUID dispatch (NO SIMD headers)
+//   - glimmer_cpu_ffn_sse42.cpp  : SSSE3 + SSE4.1 + SSE4.2 kernels only (NO AVX/AVX2/FMA/F16C)
 //   - glimmer_cpu_ffn_avx2.cpp   : AVX2 + FMA + F16C kernels only
 //   - glimmer_cpu_ffn_avx512.cpp : AVX-512F/BW/VL/DQ + VNNI kernels only
 
@@ -57,8 +58,9 @@ enum GlimmerQType : int {
 enum class CpuSimdLevel : int {
     Auto       = -1,
     Base       = 0,
-    Avx2       = 1,
-    Avx512Vnni = 2,
+    Sse42      = 1,
+    Avx2       = 2,
+    Avx512Vnni = 3,
 };
 
 // Multi-token tiling width: weights are read once from RAM across up to kCpuFfnTileT tokens.
@@ -192,6 +194,13 @@ bool dot_rows_tile_base(int qtype, const void* w_data, size_t w_row_bytes,
                         int n_in, int r0, int r1,
                         const CpuFfnActBuf& act, int t0, int nt,
                         float* out, int out_stride);
+
+bool quantize_acts_sse42(const float* x_f32, int T, int K,
+                         bool need_q80, bool need_q8k, CpuFfnActBuf& out);
+bool dot_rows_tile_sse42(int qtype, const void* w_data, size_t w_row_bytes,
+                         int n_in, int r0, int r1,
+                         const CpuFfnActBuf& act, int t0, int nt,
+                         float* out, int out_stride);
 
 bool quantize_acts_avx2(const float* x_f32, int T, int K,
                         bool need_q80, bool need_q8k, CpuFfnActBuf& out);
