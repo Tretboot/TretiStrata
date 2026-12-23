@@ -1,0 +1,177 @@
+# TretiStrata: Strata tuned for NVIDIA Pascal (sm_61: GTX 1060/1070/1080/1080 Ti/P40)
+# and legacy non-AVX x86-64 CPUs (SSE4.2 + POPCNT, e.g. Intel Xeon X5670 Westmere / Nehalem).
+#
+# Why this Dockerfile exists:
+#   1. Upstream Strata Docker images (and Dockerfile.src) hardcode -DSTRATA_PORTABLE=ON,
+#      which emits AVX2 instructions and crashes with SIGILL on pre-AVX2 CPUs.
+#   2. Upstream Strata's strata_quant CPU tier lacks an SSE4.2 SIMD tier and falls back to
+#      scalar dot_generic.cpp on non-AVX CPUs. Building with -DSTRATA_ISA_FLOOR=none and
+#      -DSTRATA_OWN_CPU_QUANT=OFF links vendored ggml-cpu compiled with GGML_SSE42=ON and
+#      GGML_AVX=OFF for vectorized SSE4.2 quantization/dot fallback.
+#   3. Compiles -DSTRATA_GEOMETRY=q4_lite (Qwen4-35B-A3B + Q4S + Looped-Core adapter)
+#      targeted specifically at CUDA 12.9 + sm_61 (-DSTRATA_EXPERIMENTAL_SM60=ON),
+#      minimizing binary size, VRAM module footprint, and compile time (~4-6 min).
+#
+# Build:
+#   docker build -t tretistrata:sm61-sse42 \
+#     --build-arg STRATA_COMMIT=$(git rev-parse HEAD) \
+#     -f tools/docker/Dockerfile.tretistrata-sm61-sse42 .
+#
+# Run (mounting pre-downloaded ISTA-DASLab Qwen4-35B-A3B-GSQ-RCO folder read-only):
+#   docker run -d --name tretistrata --gpus all -p 127.0.0.1:8080:8080 \
+#     --ulimit memlock=-1:-1 --shm-size 2g --stop-timeout 120 \
+#     -v tretistrata-data:/data -v /path/to/Qwen4-35B-A3B-GSQ-RCO:/models:ro \
+#     tretistrata:sm61-sse42
+
+ARG CUDA_IMAGE=nvidia/cuda:12.9.2-devel-ubuntu24.04
+ARG RUNTIME_BASE=ubuntu:24.04
+
+# ---- 1. Compile TretiStrata engine for Pascal (sm_61) + SSE4.2 (non-AVX)
+FROM ${CUDA_IMAGE} AS engine-build
+ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 PATH=/venv/bin:$PATH
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates git libgomp1 libatomic1 python3 python3-pip python3-venv unzip \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY terminal/requirements.txt terminal/requirements-build.txt /tmp/reqs/
+RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir -r /tmp/reqs/requirements.txt -r /tmp/reqs/requirements-build.txt
+COPY . .
+
+ARG CUDA_ARCHITECTURES="61"
+ARG STRATA_GEOMETRY="q4_lite"
+ARG STRATA_ISA_FLOOR="none"
+ARG STRATA_OWN_CPU_QUANT="OFF"
+ARG BUILD_VISION=0
+ARG BUILD_INKLING=0
+ARG BUILD_GLIMMER=1
+ARG ENGINE_VERSION=
+
+RUN --mount=type=cache,id=tretistrata-build-sm61,target=/src/build set -e; \
+    real=""; for a in $(echo "$CUDA_ARCHITECTURES" | tr ';,' '  '); do real="$real;${a}-real"; done; real=${real#;}; \
+    last=$(echo "$CUDA_ARCHITECTURES" | tr ';,' '  ' | awk '{print $NF}'); \
+    ink=OFF; [ "$BUILD_INKLING" = "1" ] && ink=ON || true; \
+    glm=OFF; [ "$BUILD_GLIMMER" = "1" ] && glm=ON || true; \
+    /venv/bin/cmake -G Ninja -S engine -B build \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+        '-DCMAKE_INSTALL_RPATH=$ORIGIN' \
+        -DSTRATA_ENABLE_CUDA=ON \
+        -DSTRATA_EXPERIMENTAL_SM60=ON \
+        -DSTRATA_BUILD_TESTS=OFF \
+        -DSTRATA_GEOMETRY="$STRATA_GEOMETRY" \
+        -DSTRATA_PORTABLE=OFF \
+        -DSTRATA_ISA_FLOOR="$STRATA_ISA_FLOOR" \
+        -DSTRATA_OWN_CPU_QUANT="$STRATA_OWN_CPU_QUANT" \
+        -DSTRATA_NATIVE_EXPERTS=ON \
+        -DSTRATA_Q6K_EXPERTS=ON \
+        -DSTRATA_BUILD_HY4=OFF \
+        -DSTRATA_BUILD_HY4_FLASH=OFF \
+        -DSTRATA_BUILD_INKLING=$ink \
+        -DSTRATA_BUILD_GLIMMER=$glm \
+        -DSTRATA_BUILD_LING32=OFF \
+        -DLING32_CUDA=OFF \
+        "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual"; \
+    . tools/packaging/engine_targets.sh; targets=$(engine_targets /venv/bin/cmake build); \
+    [ "$BUILD_INKLING" = "1" ] && targets="$targets strata-inkling" || true; \
+    [ "$BUILD_GLIMMER" = "1" ] && targets="$targets strata-glimmer" || true; \
+    /venv/bin/cmake --build build --target $targets -j "$(nproc)"; \
+    mkdir -p /stage /shapes/${STRATA_GEOMETRY}/engine /treti/bin; \
+    cp build/strata /stage/; \
+    cp build/strata /treti/bin/strata; \
+    [ -f build/libstrata_kq.so ] && cp build/libstrata_kq.so /stage/ && cp build/libstrata_kq.so /treti/bin/ || true; \
+    ver="${ENGINE_VERSION:-$(sed -n 's/^[[:space:]]*project([^)]*VERSION[[:space:]]*\([0-9][0-9.]*\).*/\1/p' engine/CMakeLists.txt | head -1)}"; \
+    cudafull=$(nvcc --version | sed -n 's/.*release \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -1); cudamajor=${cudafull%%.*}; \
+    mindriver=575.51; \
+    echo "{\"version\": \"$ver\", \"source\": \"tretistrata-sm61-sse42\", \"archs\": \"$CUDA_ARCHITECTURES\", \"cuda\": \"$cudafull\", \"portable\": false, \"isa_floor\": \"$STRATA_ISA_FLOOR\", \"own_cpu_quant\": \"$STRATA_OWN_CPU_QUANT\", \"geometry\": \"$STRATA_GEOMETRY\", \"glimmer\": \"$BUILD_GLIMMER\"}" > /stage/BUILD.json; \
+    cp /stage/BUILD.json /treti/bin/BUILD.json; \
+    python3 tools/packaging/collect_libs.py --binary build/strata --search /usr/local/cuda/lib64 --out /stage --also 'libcublasLt.so*'; \
+    cp /stage/*.so* /treti/bin/ 2>/dev/null || true; \
+    archs=""; for a in $(echo "$CUDA_ARCHITECTURES" | tr ';,' '  '); do archs="$archs --arch sm_$a"; done; \
+    last=$(echo "$CUDA_ARCHITECTURES" | tr ';,' '  ' | awk '{print $NF}'); \
+    python3 tools/packaging/package_engine.py --src /stage --backend cuda --shape "$STRATA_GEOMETRY" --version "$ver" \
+        --out "/shapes/${STRATA_GEOMETRY}/engine" $archs --arch "compute_$last" \
+        --min-driver nvidia=$mindriver --variant cuda$cudamajor --platform linux-x86_64 \
+        --build-id "tretistrata-${ver}-sm${CUDA_ARCHITECTURES}-isa${STRATA_ISA_FLOOR}-cuda${cudafull}" \
+        --include SYSTEM-LIBS.txt --include 'libstrata_kq*' --include 'licenses/*'; \
+    if [ "$BUILD_GLIMMER" = "1" ]; then \
+      glm_bin=""; \
+      if [ -f build/strata-glimmer ]; then glm_bin=build/strata-glimmer; elif [ -f build/glimmer/strata-glimmer ]; then glm_bin=build/glimmer/strata-glimmer; fi; \
+      mkdir -p /stage-glimmer /shapes/glimmer/engine; \
+      cp "$glm_bin" /stage-glimmer/strata-glimmer; \
+      cp "$glm_bin" /treti/bin/strata-glimmer; \
+      cp /stage/BUILD.json /stage-glimmer/BUILD.json; \
+      python3 tools/packaging/collect_libs.py --binary "$glm_bin" --search /usr/local/cuda/lib64 --out /stage-glimmer --also 'libcublasLt.so*'; \
+      cp /stage-glimmer/*.so* /treti/bin/ 2>/dev/null || true; \
+      python3 tools/packaging/package_engine.py --src /stage-glimmer --backend cuda --shape glimmer --version "$ver" \
+          --out /shapes/glimmer/engine $archs --arch "compute_$last" \
+          --min-driver nvidia=$mindriver --variant cuda$cudamajor --platform linux-x86_64 \
+          --build-id "tretistrata-${ver}-glimmer-sm${CUDA_ARCHITECTURES}-isa${STRATA_ISA_FLOOR}-cuda${cudafull}" \
+          --include SYSTEM-LIBS.txt --include 'licenses/*'; \
+    fi; \
+    if [ "$BUILD_INKLING" = "1" ]; then \
+      ink_bin=""; \
+      if [ -f build/src/inkling2/strata-inkling ]; then ink_bin=build/src/inkling2/strata-inkling; elif [ -f build/strata-inkling ]; then ink_bin=build/strata-inkling; fi; \
+      mkdir -p /stage-inkling /shapes/inkling2/engine; \
+      cp "$ink_bin" /stage-inkling/strata-inkling; \
+      cp "$ink_bin" /treti/bin/strata-inkling; \
+      cp /stage/BUILD.json /stage-inkling/BUILD.json; \
+      python3 tools/packaging/collect_libs.py --binary "$ink_bin" --search /usr/local/cuda/lib64 --out /stage-inkling --also 'libcublasLt.so*'; \
+      python3 tools/packaging/package_engine.py --src /stage-inkling --backend cuda --shape inkling2 --version "$ver" \
+          --out /shapes/inkling2/engine $archs --arch "compute_$last" \
+          --min-driver nvidia=$mindriver --variant cuda$cudamajor --platform linux-x86_64 \
+          --build-id "tretistrata-${ver}-sm${CUDA_ARCHITECTURES}-isa${STRATA_ISA_FLOOR}-cuda${cudafull}" \
+          --include SYSTEM-LIBS.txt --include 'licenses/*'; \
+    fi; \
+    for d in /shapes/*/engine/*/; do \
+      [ -d "$d" ] || continue; \
+      python3 tools/packaging/package_engine.py --verify "$d"; \
+      python3 tools/packaging/binary_deps.py "$d"; \
+    done
+
+# ---- 2. Runtime image (with full terminal/serve + tools + packaged q4_lite engine)
+FROM ${RUNTIME_BASE}
+ARG STRATA_VERSION=tretistrata-sm61-sse42
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        tini ca-certificates libgomp1 libatomic1 libnuma1 zlib1g python3 python3-pip python3-venv \
+    && rm -rf /var/lib/apt/lists/* /var/cache/apt/*
+
+WORKDIR /opt/tretistrata
+COPY terminal/requirements.txt /tmp/runtime-requirements.txt
+RUN python3 -m venv /opt/tretistrata/venv \
+    && /opt/tretistrata/venv/bin/pip install --no-cache-dir -r /tmp/runtime-requirements.txt
+COPY terminal /opt/tretistrata/terminal
+COPY engine/third_party/strata-gguf-py /opt/tretistrata/terminal/third_party/strata-gguf-py
+
+COPY --from=engine-build /treti/bin/ /opt/tretistrata/bin/
+COPY --from=engine-build /shapes/ /opt/strata/components/shapes/
+COPY tools/docker/entrypoint.sh tools/docker/healthcheck.sh tools/docker/tretistrata-prepare-qwen4.sh /opt/strata/
+COPY tools/docker/strata-wrapper.sh /usr/local/bin/strata
+RUN sed -i 's/\r$//' /opt/strata/*.sh /usr/local/bin/strata \
+    && chmod 0755 /opt/strata/entrypoint.sh /opt/strata/healthcheck.sh /opt/strata/tretistrata-prepare-qwen4.sh /usr/local/bin/strata /opt/tretistrata/bin/strata*
+
+ENV PATH=/opt/tretistrata/venv/bin:/opt/tretistrata/bin:$PATH \
+    LD_LIBRARY_PATH=/opt/tretistrata/bin \
+    STRATA_COMPONENTS_DIR=/opt/strata/components \
+    STRATA_INSTALL_DIR=/data/install \
+    XDG_STATE_HOME=/data/state \
+    XDG_CONFIG_HOME=/data/config \
+    HOME=/data/home \
+    PORT=8080 \
+    LANG=C.UTF-8 \
+    PYTHONUNBUFFERED=1 \
+    STRATA_IN_DOCKER=1 \
+    STRATA_ISA_FLOOR=none \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility
+
+VOLUME ["/data"]
+EXPOSE 8080
+LABEL org.opencontainers.image.title="TretiStrata" \
+      org.opencontainers.image.description="Strata fork tuned for NVIDIA Pascal (sm_61) and non-AVX SSE4.2 CPUs" \
+      com.strata.flavor="cuda12-sm61-sse42" \
+      com.strata.build="tretistrata" \
+      org.opencontainers.image.version="${STRATA_VERSION}"
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["python3", "/opt/tretistrata/terminal/serve/server.py", "--help"]

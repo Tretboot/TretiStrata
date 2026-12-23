@@ -5859,7 +5859,13 @@ bool glimmer_gemv_q8_1(int qtype, const void* W, const void* X_q8_1, float* Y_f3
     const auto* w = static_cast<const uint8_t*>(W);
     const auto* x = static_cast<const strata::glimmer::tc16::Q81Block*>(X_q8_1);
     GLIMMER_Q81_DISPATCH(qt, strata::nemochonk::detail::launch_glimmer_gemv_q8_1_t<kQT, false>(w, x, Y_f32, T, N, K, stream));
-    return cudaGetLastError() == cudaSuccess;
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        std::fprintf(stderr, "[glimmer][q8_1] CUDA error %d (%s) qtype=%d K=%d N=%d T=%d\n",
+                     static_cast<int>(err), cudaGetErrorString(err), qtype, K, N, T);
+        return false;
+    }
+    return true;
 }
 
 bool glimmer_gemv_ffn_swiglu_q8_1(int qtype_gate, const void* W_gate,

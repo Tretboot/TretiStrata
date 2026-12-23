@@ -142,7 +142,10 @@ inline void host_store_release(volatile uint32_t* p, uint32_t v) noexcept {
 }
 
 __device__ __forceinline__ void dev_store_release_sys(volatile uint32_t* p, uint32_t v) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 600)
+    // Hardware system-scope atomics (atom.global.sys.*) are unsupported on Pascal sm_61 under
+    // Windows WDDM / WSL2 and cause cuModuleLoadData to fail with cudaErrorNotSupported (801).
+    // Conditional graph loops require Volta (sm_70+) anyway, so gate system atomics to >= 700.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     atomicExch_system(const_cast<uint32_t*>(p), v);
 #else
     __threadfence_system();
@@ -151,7 +154,7 @@ __device__ __forceinline__ void dev_store_release_sys(volatile uint32_t* p, uint
 }
 
 __device__ __forceinline__ uint32_t dev_load_acquire_sys(const volatile uint32_t* p) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 600)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     return atomicAdd_system(const_cast<uint32_t*>(p), 0u);
 #else
     __threadfence_system();
@@ -275,7 +278,16 @@ __global__ void __launch_bounds__(32) k_cond_verify_and_publish(
             (next_rem >= min_rem) &&
             (next_prod < max_out) &&
             (next_pos + kBlockSize <= pos_limit);
+        // CUDA conditional graph handles require Volta (sm_70) or newer.
+        // Guarding device PTX emission prevents emitting `.extern .func cudaGraphSetConditional`
+        // into Pascal (sm_61) cubins, which otherwise causes the CUDA driver to reject loading
+        // the entire glimmer_engine.cu module with cudaErrorNotSupported (801).
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
         cudaGraphSetConditional(repeat_handle, keep_going ? 1u : 0u);
+#else
+        (void)repeat_handle;
+        (void)keep_going;
+#endif
     }
 }
 
@@ -365,6 +377,11 @@ public:
         cudaError_t ce = cudaSetDevice(b.device);
         if (ce != cudaSuccess) {
             return fail("CondLoopRunner::build: cudaSetDevice failed", ce);
+        }
+        int sm_major = 0;
+        if (cudaDeviceGetAttribute(&sm_major, cudaDevAttrComputeCapabilityMajor, b.device) != cudaSuccess ||
+            sm_major < 7) {
+            return fail("CondLoopRunner::build: conditional graphs require compute capability >= 7.0");
         }
         dev_ = b.device;
 
@@ -539,6 +556,11 @@ public:
         cudaError_t ce = cudaSetDevice(b.device);
         if (ce != cudaSuccess) {
             return fail("CondLoopRunner::build_from_capture: cudaSetDevice failed", ce);
+        }
+        int sm_major = 0;
+        if (cudaDeviceGetAttribute(&sm_major, cudaDevAttrComputeCapabilityMajor, b.device) != cudaSuccess ||
+            sm_major < 7) {
+            return fail("CondLoopRunner::build_from_capture: conditional graphs require compute capability >= 7.0");
         }
         dev_ = b.device;
 

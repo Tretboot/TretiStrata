@@ -6080,6 +6080,34 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         void* fs_wait_evs[64];
         int32_t fs_wait_exp[64];
         int fs_waits = 0;
+        // TretiStrata: when STRATA_PCIE_PAGEABLE>=2 streams file-tier GGUF misses over PCIe DMA,
+        // fetch & assemble the layer's missed experts in parallel across fetch_threads_ via prefetch()
+        // instead of serially 1-by-1 inside the loop below (STRATA_PCIE_PF_BATCH=0 disables for A/B).
+        static const bool pcie_pf_batch = [] {
+            const char* v = std::getenv("STRATA_PCIE_PF_BATCH");
+            return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+        }();
+        if (pcie_pf_batch && m > 1 && d.fs == nullptr && !reference && treti_pcie_pageable_mode() >= 2) {
+            int64_t pcie_pf[64];
+            int n_pf = 0, pf_miss_rank = 0;
+            for (int q = 0; q < nd && n_pf < 64 && n_pf < P.staging_cap; ++q) {
+                if (skip_d[q]) continue;
+                const int32_t e = ids[distinct[q]];
+                if (e < 0 || e >= d.n_expert) continue;
+                const size_t index = size_t(d.layers) * size_t(d.n_expert) + size_t(e);
+                if (d.host_res[index] >= 0) continue;
+                if (d.peer != nullptr && d.peer->has(d.layers, e)) continue;
+                if (helper_holds(e)) continue;
+                if (fetch_on ? pick[q] : pf_miss_rank >= nmiss - m) {
+                    const bool can_pcie = P.pcie_mode == 0
+                                              ? d.src->pcie_pinned(d.layers, e)
+                                              : d.src->device_alias(d.layers, e) != nullptr;
+                    if (can_pcie) pcie_pf[n_pf++] = (int64_t) e;
+                }
+                ++pf_miss_rank;
+            }
+            if (n_pf > 1) d.src->prefetch(d.layers, pcie_pf, (int64_t) n_pf);
+        }
         for (int q = 0; q < nd; ++q) {
             const int64_t i0 = distinct[q];
             const int32_t e = ids[i0];

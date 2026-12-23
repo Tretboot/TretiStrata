@@ -17,6 +17,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -200,7 +201,17 @@ inline void cpu_pause() noexcept {
 } // namespace host_pool_detail
 
 // Computes safe worker count: min(physical_cores, cgroup_quota) - 1, clamped to >= 1.
+// Opt-in STRATA_GLIMMER_CPU_WORKERS=<N> overrides auto detection (useful in VM/WSL2
+// environments where virtual topology under-reports physical cores).
 inline int recommended_host_worker_count(int requested_max = 0) {
+    if (const char* env_w = std::getenv("STRATA_GLIMMER_CPU_WORKERS")) {
+        const int v = std::atoi(env_w);
+        if (v > 0) {
+            int w = std::min(v, 128);
+            if (requested_max > 0) w = std::min(w, requested_max);
+            return std::max(1, w);
+        }
+    }
     const int phys = host_pool_detail::detect_physical_cores();
     const int cg = host_pool_detail::read_cgroup_cpu_quota();
     int effective = (cg > 0) ? std::min(phys, cg) : phys;

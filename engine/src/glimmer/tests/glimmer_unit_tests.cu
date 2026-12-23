@@ -2157,8 +2157,9 @@ static void test_kernel_cpu_reference_parity(const TempDir& tmp, const cudaDevic
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
             CHECK_TRUE(w.x_f16_fmt == ActBufFormat::MxFp8 || w.x_f16_fmt == ActBufFormat::NvFp4Lt ||
                            w.x_f16_fmt == ActBufFormat::Fp8 || w.x_f16_fmt == ActBufFormat::Bf16 ||
-                           w.x_f16_fmt == ActBufFormat::Fp16,
-                       "Expected ActBufFormat::MxFp8, NvFp4Lt, Fp8, Bf16, or Fp16 after Q4_K T=32");
+                           w.x_f16_fmt == ActBufFormat::Fp16 ||
+                           (w.x_f16_fmt == ActBufFormat::Invalid && w.q8_1_valid),
+                       "Expected a supported activation format or valid Q8_1 fallback after Q4_K T=32");
             check_matmul_parity(f_q4k, h_x32, d_y.download(), 32, N, K, 0.6, 0.12, "ActBufFormat Q4_K T=32");
 
             impl.project_inner(w, m_f16, d_x.ptr, d_y.ptr, 8, false);
@@ -3011,7 +3012,7 @@ static void test_suffix_peek_commit() {
 }
 
 // ============================================================================
-// Test 11: cpu_ffn_slice_worker Base vs AVX2/AVX512 parity + SharedKvPageCore
+// Test 11: cpu_ffn_slice_worker Base vs SSE4.2/AVX2/AVX512 parity + SharedKvPageCore
 // ============================================================================
 static void test_cpu_ffn_and_shared_kv_pool(const TempDir& tmp) {
     SplitMix64 rng(0xCFF90001ULL);
@@ -3027,9 +3028,14 @@ static void test_cpu_ffn_and_shared_kv_pool(const TempDir& tmp) {
             {2,  3,  7},  // Q4_0 / Q4_1 / Q5_1
             {11, 13, 14}, // Q3_K / Q5_K / Q6_K
             {1,  30, 39}, // F16 / BF16 / MXFP4
+            {0,  6,  17}, // F32 / Q5_0 / IQ2_XS
+            {18, 20, 22}, // IQ3_XXS / IQ4_NL / IQ2_S
         };
         const CpuSimdLevel detected = cpu_ffn_detect_simd();
         std::vector<CpuSimdLevel> levels = {CpuSimdLevel::Base};
+        if (static_cast<int>(detected) >= static_cast<int>(CpuSimdLevel::Sse42)) {
+            levels.push_back(CpuSimdLevel::Sse42);
+        }
         if (static_cast<int>(detected) >= static_cast<int>(CpuSimdLevel::Avx2)) {
             levels.push_back(CpuSimdLevel::Avx2);
         }
